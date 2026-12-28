@@ -3,13 +3,14 @@ using System.Formats.Asn1;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
 
 namespace PBSLoaderCommonMultiplayer.Protocol.Security
 {
     /// <summary>
-    /// ECDSA P-256. No Windows (e no Wine/Proton) usa a bcrypt.dll direto: o .NET 6 faria isso pela ncrypt.dll, que no
-    /// Wine não cria, não importa e não exporta essas chaves (0x80090029). Fora do Windows, segue com o ECDsa do .NET.
-    /// O arquivo de chave continua em PKCS#8 e as assinaturas em r||s de 64 bytes.
+    /// ECDSA P-256 por dois caminhos. Primeiro o ECDsa do .NET, como o mod sempre fez. Se ele falhar no Windows (no
+    /// Wine/Proton a ncrypt.dll não cria, não importa e não exporta essas chaves: 0x80090029), tenta pela bcrypt.dll.
+    /// Nos dois, o arquivo de chave é PKCS#8 e as assinaturas são r||s de 64 bytes.
     /// </summary>
     sealed class P256Key : IDisposable
     {
@@ -26,41 +27,84 @@ namespace PBSLoaderCommonMultiplayer.Protocol.Security
         static IntPtr _algorithm;
 
         readonly ECDsa? _managed;
-        IntPtr _handle;
+        readonly KeyHandle? _handle;
 
         P256Key(ECDsa managed) => _managed = managed;
-        P256Key(IntPtr handle) => _handle = handle;
+        P256Key(KeyHandle handle) => _handle = handle;
 
         public static P256Key Generate()
         {
-            if (!OperatingSystem.IsWindows()) return new P256Key(ECDsa.Create(ECCurve.NamedCurves.nistP256));
-
-            Check(BCryptGenerateKeyPair(Algorithm(), out IntPtr handle, 256, 0));
-            int status = BCryptFinalizeKeyPair(handle, 0);
-            if (status != 0) BCryptDestroyKey(handle);
-            Check(status);
-            return new P256Key(handle);
+            try
+            {
+                return Checked(new P256Key(ECDsa.Create(ECCurve.NamedCurves.nistP256)), exportPrivate: true);
+            }
+            catch (Exception) when (OperatingSystem.IsWindows())
+            {
+                return Checked(GenerateBcrypt(), exportPrivate: true);
+            }
         }
 
         /// <summary>Chave privada PKCS#8 inteira; <see cref="CryptographicException"/> se não for ECDSA P-256.</summary>
         public static P256Key ImportPkcs8(ReadOnlySpan<byte> pkcs8)
         {
-            if (!OperatingSystem.IsWindows())
+            try
             {
-                ECDsa ecdsa = ECDsa.Create();
-                try
-                {
-                    ecdsa.ImportPkcs8PrivateKey(pkcs8, out int read);
-                    if (read != pkcs8.Length || ecdsa.KeySize != 256) throw new CryptographicException("não é ECDSA P-256");
-                    return new P256Key(ecdsa);
-                }
-                catch
-                {
-                    ecdsa.Dispose();
-                    throw;
-                }
+                return Checked(ImportDotNet(pkcs8), exportPrivate: false);
             }
+            catch (Exception) when (OperatingSystem.IsWindows())
+            {
+                return Checked(ImportBcrypt(pkcs8), exportPrivate: false);
+            }
+        }
 
+        /// <summary>
+        /// Usa a chave antes de entregá-la: se ela só fosse falhar depois, o outro caminho ainda pode ser tentado. Também
+        /// recusa um arquivo cuja parte secreta não combina com a pública, que a bcrypt do Wine importa sem reclamar.
+        /// </summary>
+        static P256Key Checked(P256Key key, bool exportPrivate)
+        {
+            try
+            {
+                if (exportPrivate) CryptographicOperations.ZeroMemory(key.ExportPkcs8());
+                var data = new byte[1];
+                if (!VerifyData(key.ExportPublicKey(), data, key.SignData(data)))
+                    throw new CryptographicException("a parte secreta e a pública da chave não combinam");
+                return key;
+            }
+            catch
+            {
+                key.Dispose();
+                throw;
+            }
+        }
+
+        static P256Key GenerateBcrypt()
+        {
+            Check(BCryptGenerateKeyPair(Algorithm(), out KeyHandle handle, 256, 0));
+            int status = BCryptFinalizeKeyPair(handle, 0);
+            if (status != 0) handle.Dispose();
+            Check(status);
+            return new P256Key(handle);
+        }
+
+        static P256Key ImportDotNet(ReadOnlySpan<byte> pkcs8)
+        {
+            ECDsa ecdsa = ECDsa.Create();
+            try
+            {
+                ecdsa.ImportPkcs8PrivateKey(pkcs8, out int read);
+                if (read != pkcs8.Length || ecdsa.KeySize != 256) throw new CryptographicException("não é ECDSA P-256");
+                return new P256Key(ecdsa);
+            }
+            catch
+            {
+                ecdsa.Dispose();
+                throw;
+            }
+        }
+
+        static P256Key ImportBcrypt(ReadOnlySpan<byte> pkcs8)
+        {
             byte[] copy = pkcs8.ToArray();
             byte[]? blob = null;
             try
@@ -84,6 +128,9 @@ namespace PBSLoaderCommonMultiplayer.Protocol.Security
             if (_managed != null) return _managed.ExportPkcs8PrivateKey();
 
             byte[] blob = Export(PrivateBlob); // cabeçalho de 8 bytes, X, Y, D
+            var inner = new AsnWriter(AsnEncodingRules.DER);
+            var outer = new AsnWriter(AsnEncodingRules.DER);
+            byte[]? ecPrivateKey = null;
             try
             {
                 if (blob.Length != 8 + 3 * Coordinate) throw new CryptographicException("chave privada com tamanho inesperado");
@@ -91,7 +138,6 @@ namespace PBSLoaderCommonMultiplayer.Protocol.Security
                 point[0] = 4; // ponto sem compressão
                 Buffer.BlockCopy(blob, 8, point, 1, 2 * Coordinate);
 
-                var inner = new AsnWriter(AsnEncodingRules.DER);
                 using (inner.PushSequence())
                 {
                     inner.WriteInteger(1);
@@ -100,7 +146,6 @@ namespace PBSLoaderCommonMultiplayer.Protocol.Security
                         inner.WriteBitString(point);
                 }
 
-                var outer = new AsnWriter(AsnEncodingRules.DER);
                 using (outer.PushSequence())
                 {
                     outer.WriteInteger(0);
@@ -109,14 +154,17 @@ namespace PBSLoaderCommonMultiplayer.Protocol.Security
                         outer.WriteObjectIdentifier(EcPublicKeyOid);
                         outer.WriteObjectIdentifier(Prime256v1Oid);
                     }
-                    byte[] ecPrivateKey = inner.Encode();
+                    ecPrivateKey = inner.Encode();
                     outer.WriteOctetString(ecPrivateKey);
-                    CryptographicOperations.ZeroMemory(ecPrivateKey);
                 }
                 return outer.Encode();
             }
             finally
             {
+                // Reset apaga o buffer interno do escritor, que também guarda a chave secreta
+                inner.Reset();
+                outer.Reset();
+                if (ecPrivateKey != null) CryptographicOperations.ZeroMemory(ecPrivateKey);
                 CryptographicOperations.ZeroMemory(blob);
             }
         }
@@ -147,10 +195,9 @@ namespace PBSLoaderCommonMultiplayer.Protocol.Security
             if (_managed != null)
                 return _managed.SignData(data, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
 
-            if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(P256Key));
             byte[] hash = SHA256.HashData(data);
             var signature = new byte[2 * Coordinate];
-            Check(BCryptSignHash(_handle, IntPtr.Zero, hash, hash.Length, signature, signature.Length, out int written, 0));
+            Check(BCryptSignHash(_handle!, IntPtr.Zero, hash, hash.Length, signature, signature.Length, out int written, 0));
             if (written != signature.Length) throw new CryptographicException("assinatura com tamanho inesperado");
             return signature;
         }
@@ -158,46 +205,54 @@ namespace PBSLoaderCommonMultiplayer.Protocol.Security
         public static bool VerifyData(ReadOnlySpan<byte> publicKey, byte[] data, ReadOnlySpan<byte> signature)
         {
             if (publicKey.Length != 2 * Coordinate || signature.Length != 2 * Coordinate) return false;
-            if (!OperatingSystem.IsWindows())
+            if (!OperatingSystem.IsWindows()) return VerifyDotNet(publicKey, data, signature);
+            try
             {
-                var parameters = new ECParameters
-                {
-                    Curve = ECCurve.NamedCurves.nistP256,
-                    Q = new ECPoint
-                    {
-                        X = publicKey.Slice(0, Coordinate).ToArray(),
-                        Y = publicKey.Slice(Coordinate, Coordinate).ToArray(),
-                    },
-                };
-                using ECDsa verifier = ECDsa.Create(parameters);
-                return verifier.VerifyData(data, signature, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+                if (VerifyDotNet(publicKey, data, signature)) return true;
             }
+            catch (Exception)
+            {
+                // o .NET não conseguiu: tenta pela bcrypt
+            }
+            // O ECDsa do .NET no Windows responde "não confere" mesmo quando a falha é do sistema, então o "não" também
+            // passa pelo segundo caminho. Uma assinatura falsa é recusada pelos dois.
+            return VerifyBcrypt(publicKey, data, signature);
+        }
 
+        static bool VerifyDotNet(ReadOnlySpan<byte> publicKey, byte[] data, ReadOnlySpan<byte> signature)
+        {
+            var parameters = new ECParameters
+            {
+                Curve = ECCurve.NamedCurves.nistP256,
+                Q = new ECPoint
+                {
+                    X = publicKey.Slice(0, Coordinate).ToArray(),
+                    Y = publicKey.Slice(Coordinate, Coordinate).ToArray(),
+                },
+            };
+            using ECDsa verifier = ECDsa.Create(parameters);
+            return verifier.VerifyData(data, signature, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+        }
+
+        static bool VerifyBcrypt(ReadOnlySpan<byte> publicKey, byte[] data, ReadOnlySpan<byte> signature)
+        {
             var blob = new byte[8 + 2 * Coordinate];
             BitConverter.TryWriteBytes(blob.AsSpan(0), PublicMagic);
             BitConverter.TryWriteBytes(blob.AsSpan(4), Coordinate);
             publicKey.CopyTo(blob.AsSpan(8));
-            IntPtr key = Import(PublicBlob, blob);
-            try
-            {
-                byte[] hash = SHA256.HashData(data);
-                byte[] sig = signature.ToArray();
-                int status = BCryptVerifySignature(key, IntPtr.Zero, hash, hash.Length, sig, sig.Length, 0);
-                if (status == InvalidSignature) return false;
-                Check(status);
-                return true;
-            }
-            finally
-            {
-                BCryptDestroyKey(key);
-            }
+            using KeyHandle key = Import(PublicBlob, blob);
+            byte[] hash = SHA256.HashData(data);
+            byte[] sig = signature.ToArray();
+            int status = BCryptVerifySignature(key, IntPtr.Zero, hash, hash.Length, sig, sig.Length, 0);
+            if (status == InvalidSignature) return false;
+            Check(status);
+            return true;
         }
 
         public void Dispose()
         {
             _managed?.Dispose();
-            if (_handle != IntPtr.Zero) BCryptDestroyKey(_handle);
-            _handle = IntPtr.Zero;
+            _handle?.Dispose();
         }
 
         static byte[] PrivateBlobFromPkcs8(byte[] pkcs8)
@@ -209,31 +264,25 @@ namespace PBSLoaderCommonMultiplayer.Protocol.Security
             AsnReader algorithm = info.ReadSequence();
             if (algorithm.ReadObjectIdentifier() != EcPublicKeyOid || algorithm.ReadObjectIdentifier() != Prime256v1Oid) throw Invalid();
 
-            var keyReader = new AsnReader(info.ReadOctetString(), AsnEncodingRules.BER);
+            // TryReadPrimitiveOctetString aponta para dentro de "pkcs8", que quem chamou apaga: nenhuma cópia fica para trás
+            if (!info.TryReadPrimitiveOctetString(out ReadOnlyMemory<byte> ecPrivateKey)) throw Invalid();
+            var keyReader = new AsnReader(ecPrivateKey, AsnEncodingRules.BER);
             AsnReader key = keyReader.ReadSequence();
             keyReader.ThrowIfNotEmpty();
             if (!key.TryReadInt32(out int keyVersion) || keyVersion != 1) throw Invalid();
-            byte[] d = key.ReadOctetString();
-            try
-            {
-                if (d.Length != Coordinate) throw Invalid();
-                var curveTag = new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true);
-                if (key.HasData && key.PeekTag().HasSameClassAndValue(curveTag)) key.ReadEncodedValue();
-                AsnReader wrapper = key.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 1, isConstructed: true));
-                byte[] point = wrapper.ReadBitString(out _);
-                if (point.Length != 1 + 2 * Coordinate || point[0] != 4) throw Invalid();
+            if (!key.TryReadPrimitiveOctetString(out ReadOnlyMemory<byte> d) || d.Length != Coordinate) throw Invalid();
+            var curveTag = new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true);
+            if (key.HasData && key.PeekTag().HasSameClassAndValue(curveTag)) key.ReadEncodedValue();
+            AsnReader wrapper = key.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 1, isConstructed: true));
+            byte[] point = wrapper.ReadBitString(out _);
+            if (point.Length != 1 + 2 * Coordinate || point[0] != 4) throw Invalid();
 
-                var blob = new byte[8 + 3 * Coordinate];
-                BitConverter.TryWriteBytes(blob.AsSpan(0), PrivateMagic);
-                BitConverter.TryWriteBytes(blob.AsSpan(4), Coordinate);
-                Buffer.BlockCopy(point, 1, blob, 8, 2 * Coordinate);
-                Buffer.BlockCopy(d, 0, blob, 8 + 2 * Coordinate, Coordinate);
-                return blob;
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(d);
-            }
+            var blob = new byte[8 + 3 * Coordinate];
+            BitConverter.TryWriteBytes(blob.AsSpan(0), PrivateMagic);
+            BitConverter.TryWriteBytes(blob.AsSpan(4), Coordinate);
+            Buffer.BlockCopy(point, 1, blob, 8, 2 * Coordinate);
+            d.Span.CopyTo(blob.AsSpan(8 + 2 * Coordinate));
+            return blob;
 
             static CryptographicException Invalid() => new CryptographicException("não é uma chave privada ECDSA P-256");
         }
@@ -248,18 +297,19 @@ namespace PBSLoaderCommonMultiplayer.Protocol.Security
             }
         }
 
-        static IntPtr Import(string type, byte[] blob)
+        static KeyHandle Import(string type, byte[] blob)
         {
-            Check(BCryptImportKeyPair(Algorithm(), IntPtr.Zero, type, out IntPtr key, blob, blob.Length, 0));
+            int status = BCryptImportKeyPair(Algorithm(), IntPtr.Zero, type, out KeyHandle key, blob, blob.Length, 0);
+            if (status != 0) key.Dispose();
+            Check(status);
             return key;
         }
 
         byte[] Export(string type)
         {
-            if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(P256Key));
-            Check(BCryptExportKey(_handle, IntPtr.Zero, type, null, 0, out int size, 0));
+            Check(BCryptExportKey(_handle!, IntPtr.Zero, type, null, 0, out int size, 0));
             var blob = new byte[size];
-            Check(BCryptExportKey(_handle, IntPtr.Zero, type, blob, blob.Length, out size, 0));
+            Check(BCryptExportKey(_handle!, IntPtr.Zero, type, blob, blob.Length, out size, 0));
             return blob;
         }
 
@@ -274,30 +324,38 @@ namespace PBSLoaderCommonMultiplayer.Protocol.Security
 
         [DllImport("bcrypt.dll")]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        static extern int BCryptGenerateKeyPair(IntPtr algorithm, out IntPtr key, int bits, int flags);
+        static extern int BCryptGenerateKeyPair(IntPtr algorithm, out KeyHandle key, int bits, int flags);
 
         [DllImport("bcrypt.dll")]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        static extern int BCryptFinalizeKeyPair(IntPtr key, int flags);
+        static extern int BCryptFinalizeKeyPair(KeyHandle key, int flags);
 
         [DllImport("bcrypt.dll", CharSet = CharSet.Unicode)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        static extern int BCryptImportKeyPair(IntPtr algorithm, IntPtr importKey, string type, out IntPtr key, byte[] input, int length, int flags);
+        static extern int BCryptImportKeyPair(IntPtr algorithm, IntPtr importKey, string type, out KeyHandle key, byte[] input, int length, int flags);
 
         [DllImport("bcrypt.dll", CharSet = CharSet.Unicode)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        static extern int BCryptExportKey(IntPtr key, IntPtr exportKey, string type, byte[]? output, int length, out int written, int flags);
+        static extern int BCryptExportKey(KeyHandle key, IntPtr exportKey, string type, byte[]? output, int length, out int written, int flags);
 
         [DllImport("bcrypt.dll")]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        static extern int BCryptSignHash(IntPtr key, IntPtr padding, byte[] hash, int hashLength, byte[] signature, int signatureLength, out int written, int flags);
+        static extern int BCryptSignHash(KeyHandle key, IntPtr padding, byte[] hash, int hashLength, byte[] signature, int signatureLength, out int written, int flags);
 
         [DllImport("bcrypt.dll")]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        static extern int BCryptVerifySignature(IntPtr key, IntPtr padding, byte[] hash, int hashLength, byte[] signature, int signatureLength, int flags);
+        static extern int BCryptVerifySignature(KeyHandle key, IntPtr padding, byte[] hash, int hashLength, byte[] signature, int signatureLength, int flags);
 
         [DllImport("bcrypt.dll")]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         static extern int BCryptDestroyKey(IntPtr key);
+
+        /// <summary>Destrói a chave nativa mesmo sem Dispose, e nunca enquanto uma chamada ainda a usa.</summary>
+        sealed class KeyHandle : SafeHandleZeroOrMinusOneIsInvalid
+        {
+            public KeyHandle() : base(ownsHandle: true) { }
+
+            protected override bool ReleaseHandle() => BCryptDestroyKey(handle) == 0;
+        }
     }
 }
