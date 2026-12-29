@@ -26,6 +26,10 @@ namespace PBSLoaderCommonMultiplayer.Protocol.Security
         static readonly object AlgorithmGate = new object();
         static IntPtr _algorithm;
 
+        // Só muda no Windows, quando um caminho falha e o outro dá certo com os mesmos dados: daí em diante o que
+        // funcionou vai primeiro, e o outro continua como reserva.
+        static volatile bool _bcryptFirst;
+
         readonly ECDsa? _managed;
         readonly KeyHandle? _handle;
 
@@ -34,27 +38,62 @@ namespace PBSLoaderCommonMultiplayer.Protocol.Security
 
         public static P256Key Generate()
         {
+            bool bcrypt = _bcryptFirst;
             try
             {
-                return Checked(new P256Key(ECDsa.Create(ECCurve.NamedCurves.nistP256)), exportPrivate: true);
+                return GenerateWith(bcrypt);
             }
-            catch (Exception) when (OperatingSystem.IsWindows())
+            catch (Exception first) when (OperatingSystem.IsWindows())
             {
-                return Checked(GenerateBcrypt(), exportPrivate: true);
+                try
+                {
+                    P256Key key = GenerateWith(!bcrypt);
+                    _bcryptFirst = !bcrypt;
+                    return key;
+                }
+                catch (Exception second)
+                {
+                    throw BothFailed(bcrypt, first, second);
+                }
             }
         }
 
         /// <summary>Chave privada PKCS#8 inteira; <see cref="CryptographicException"/> se não for ECDSA P-256.</summary>
         public static P256Key ImportPkcs8(ReadOnlySpan<byte> pkcs8)
         {
+            bool bcrypt = _bcryptFirst;
             try
             {
-                return Checked(ImportDotNet(pkcs8), exportPrivate: false);
+                return ImportWith(bcrypt, pkcs8);
             }
-            catch (Exception) when (OperatingSystem.IsWindows())
+            catch (Exception first) when (OperatingSystem.IsWindows())
             {
-                return Checked(ImportBcrypt(pkcs8), exportPrivate: false);
+                try
+                {
+                    P256Key key = ImportWith(!bcrypt, pkcs8);
+                    _bcryptFirst = !bcrypt;
+                    return key;
+                }
+                catch (Exception second)
+                {
+                    throw BothFailed(bcrypt, first, second);
+                }
             }
+        }
+
+        static P256Key GenerateWith(bool bcrypt) =>
+            Checked(bcrypt ? GenerateBcrypt() : new P256Key(ECDsa.Create(ECCurve.NamedCurves.nistP256)), exportPrivate: true);
+
+        static P256Key ImportWith(bool bcrypt, ReadOnlySpan<byte> pkcs8) =>
+            Checked(bcrypt ? ImportBcrypt(pkcs8) : ImportDotNet(pkcs8), exportPrivate: false);
+
+        static CryptographicException BothFailed(bool bcryptWasFirst, Exception first, Exception second)
+        {
+            (Exception dotNet, Exception bcrypt) = bcryptWasFirst ? (second, first) : (first, second);
+            return new CryptographicException(
+                $"os dois métodos falharam. .NET: {dotNet.Message} (0x{dotNet.HResult:X8}); " +
+                $"bcrypt: {bcrypt.Message} (0x{bcrypt.HResult:X8})",
+                new AggregateException(dotNet, bcrypt));
         }
 
         /// <summary>
@@ -206,18 +245,34 @@ namespace PBSLoaderCommonMultiplayer.Protocol.Security
         {
             if (publicKey.Length != 2 * Coordinate || signature.Length != 2 * Coordinate) return false;
             if (!OperatingSystem.IsWindows()) return VerifyDotNet(publicKey, data, signature);
+
+            bool bcrypt = _bcryptFirst;
+            Exception? first = null;
             try
             {
-                if (VerifyDotNet(publicKey, data, signature)) return true;
+                if (VerifyWith(bcrypt, publicKey, data, signature)) return true;
+                // A bcrypt separa "não confere" de erro. Já o ECDsa do .NET no Windows responde "não confere" mesmo
+                // quando a falha é do sistema, então o "não" dele ainda passa pelo outro caminho.
+                if (bcrypt) return false;
             }
-            catch (Exception)
+            catch (Exception e)
             {
-                // o .NET não conseguiu: tenta pela bcrypt
+                first = e; // tenta o outro
             }
-            // O ECDsa do .NET no Windows responde "não confere" mesmo quando a falha é do sistema, então o "não" também
-            // passa pelo segundo caminho. Uma assinatura falsa é recusada pelos dois.
-            return VerifyBcrypt(publicKey, data, signature);
+            try
+            {
+                bool valid = VerifyWith(!bcrypt, publicKey, data, signature);
+                if (valid) _bcryptFirst = !bcrypt;
+                return valid;
+            }
+            catch (Exception second) when (first != null)
+            {
+                throw BothFailed(bcrypt, first, second);
+            }
         }
+
+        static bool VerifyWith(bool bcrypt, ReadOnlySpan<byte> publicKey, byte[] data, ReadOnlySpan<byte> signature) =>
+            bcrypt ? VerifyBcrypt(publicKey, data, signature) : VerifyDotNet(publicKey, data, signature);
 
         static bool VerifyDotNet(ReadOnlySpan<byte> publicKey, byte[] data, ReadOnlySpan<byte> signature)
         {
